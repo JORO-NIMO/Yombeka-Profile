@@ -1,0 +1,21 @@
+name: i_will_be_there_poster_creator
+description: A minimal Flutter app for creating posters (web + mobile) — MVP
+version: 0.1.0+1
+environment:
+  sdk: '>=2.17.0 <3.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  http: ^0.13.6
+  provider: ^6.0.5
+  uuid: ^3.0.7
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/sample_logo.png
