@@ -1,288 +1,285 @@
-import 'dart:typed_data';
-import 'dart:ui' as ui;
+import 'dart:async';
+import 'dart:convert';
 import 'package:flutter/material.dart';
-import 'package:flutter/rendering.dart';
-import 'package:uuid/uuid.dart';
-import '../services/api_service.dart';
+import 'package:flutter_inappwebview/flutter_inappwebview.dart';
 import 'package:provider/provider.dart';
-import '../main.dart';
-
-// Minimal poster editor demonstrating draggable, resizable, rotatable text and images
-// - Uses Stack and Positioned for objects
-// - Each object keeps its own transform
-// - Can export canvas to PNG (bytes)
-
-class PosterObject {
-  String id;
-  String type; // 'text' or 'image'
-  String text;
-  String? imageUrl; // optional
-  Offset position;
-  double scale;
-  double rotation; // radians
-  Color color;
-  double fontSize;
-
-  PosterObject.text(this.text)
-      : id = Uuid().v4(),
-        type = 'text',
-        imageUrl = null,
-        position = Offset(100, 100),
-        scale = 1,
-        rotation = 0,
-        color = Colors.black,
-        fontSize = 28;
-
-  PosterObject.image(String url)
-      : id = Uuid().v4(),
-        type = 'image',
-        text = '',
-        imageUrl = url,
-        position = Offset(60, 60),
-        scale = 1,
-        rotation = 0,
-        color = Colors.white,
-        fontSize = 12;
-
-  Map<String, dynamic> toJson() => {
-        'id': id,
-        'type': type,
-        'text': text,
-        'imageUrl': imageUrl,
-        'x': position.dx,
-        'y': position.dy,
-        'scale': scale,
-        'rotation': rotation,
-        'color': color.value,
-        'fontSize': fontSize,
-      };
-
-  static PosterObject fromJson(Map<String, dynamic> j) {
-    if (j['type'] == 'image') {
-      final p = PosterObject.image(j['imageUrl'] ?? '');
-      p.id = j['id'];
-      p.position = Offset((j['x'] ?? 0).toDouble(), (j['y'] ?? 0).toDouble());
-      p.scale = (j['scale'] ?? 1).toDouble();
-      p.rotation = (j['rotation'] ?? 0).toDouble();
-      return p;
-    } else {
-      final p = PosterObject.text(j['text'] ?? '');
-      p.id = j['id'];
-      p.position = Offset((j['x'] ?? 0).toDouble(), (j['y'] ?? 0).toDouble());
-      p.scale = (j['scale'] ?? 1).toDouble();
-      p.rotation = (j['rotation'] ?? 0).toDouble();
-      p.color = Color((j['color'] ?? Colors.black.value));
-      p.fontSize = (j['fontSize'] ?? 28).toDouble();
-      return p;
-    }
-  }
-}
+import 'package:web_socket_channel/web_socket_channel.dart';
+import '../services/api_service.dart';
 
 class EditorScreen extends StatefulWidget {
+  const EditorScreen({Key? key}) : super(key: key);
+
   @override
   _EditorScreenState createState() => _EditorScreenState();
 }
 
-    }
-  }
-
-  Map<String, dynamic> _serializePoster() {
-    return {
-      'width': 600,
-      'height': 800,
-      'objects': objects.map((o) => o.toJson()).toList(),
-    };
-  }
-
-  Future<void> _saveTemplate() async {
-    // For MVP, if token exists use backend, otherwise show JSON
-    final posterJson = _serializePoster();
-    final appState = Provider.of<AppState>(context, listen: false);
-    if (appState.token != null) {
-      final api = ApiService();
-      final res = await api.saveTemplate(appState.token!, {
-        'event_name': 'Saved Template',
-        'date': '',
-        'time': '',
-        'location': '',
-        'poster_data': posterJson,
-      });
-      if (res != null && res['id'] != null) {
-        showDialog(context: context, builder: (_) => AlertDialog(title: Text('Saved'), content: Text('Template saved with id ${res['id']}')));
-      } else {
-        showDialog(context: context, builder: (_) => AlertDialog(title: Text('Error'), content: Text('Failed to save')));
-      }
-    } else {
-      showDialog(context: context, builder: (_) => AlertDialog(title: Text('Poster JSON'), content: SingleChildScrollView(child: Text(posterJson.toString()))));
-    }
-  }
-}
-
 class _EditorScreenState extends State<EditorScreen> {
-  GlobalKey _canvasKey = GlobalKey();
-  List<PosterObject> objects = [];
-  String selectedId = '';
+  InAppWebViewController? _webViewController;
+  WebSocketChannel? _channel;
+  Timer? _syncTimer;
+  String? _eventId;
+  String _eventName = 'New Event';
+  bool _isSaving = false;
+  bool _isDownloading = false;
+  bool _isWebViewReady = false;
+
+  final TextEditingController _eventNameController = TextEditingController();
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final args = ModalRoute.of(context)!.settings.arguments as Map<String, String?>?;
+    if (args != null) {
+      _eventId = args['eventId'];
+      _eventName = args['eventName'] ?? 'New Event';
+      _eventNameController.text = _eventName;
+    }
+  }
 
   @override
   void initState() {
     super.initState();
-    // Add sample fields
-    objects.add(PosterObject.text('Event Name'));
-    objects.add(PosterObject.text('Date: 2025-11-11'));
-    objects.add(PosterObject.text('Time: 6:00 PM'));
-    objects.add(PosterObject.text('Location: Example Hall'));
-    objects.add(PosterObject.image('assets/sample_logo.png'));
+    _connectWebSocket();
   }
 
-  PosterObject? get selected => objects.firstWhere((o) => o.id == selectedId, orElse: () => objects.isEmpty ? null : objects.first);
+  void _connectWebSocket() {
+    final apiService = Provider.of<AppState>(context, listen: false).apiService;
+    final token = apiService.token;
+    // Use wss for production if your server supports it
+    final wsUrl = '${apiService.baseUrl.replaceFirst('http', 'ws')}/ws?token=$token&eventId=$_eventId';
+    _channel = WebSocketChannel.connect(Uri.parse(wsUrl));
 
-  void _addText() {
-    setState(() {
-      final p = PosterObject.text('New Text');
-      p.position = Offset(80, 200);
-      objects.add(p);
-      selectedId = p.id;
+    _channel!.stream.listen((message) {
+      final data = jsonDecode(message);
+      if (data['type'] == 'canvas_update' && _webViewController != null) {
+        // Prevent re-broadcasting the update we just received
+        _webViewController?.evaluateJavascript(source: 'window.loadFabricData(${jsonEncode(data['payload'])}, true);');
+      }
     });
   }
 
-  void _addLogo() {
-    setState(() {
-      final p = PosterObject.image('assets/sample_logo.png');
-      p.position = Offset(120, 120);
-      objects.add(p);
-      selectedId = p.id;
+  void _startAutoSync() {
+    _syncTimer?.cancel();
+    _syncTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
+      _sendCanvasData();
     });
   }
 
-  Future<Uint8List?> _exportPng() async {
-    try {
-      RenderRepaintBoundary boundary = _canvasKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
-      ui.Image image = await boundary.toImage(pixelRatio: 3.0);
-      ByteData? byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-      return byteData.buffer.asUint8List();
-    } catch (e) {
-      print('Export error: $e');
-      return null;
+  Future<void> _sendCanvasData() async {
+    if (_webViewController == null || _channel == null) return;
+    final fabricData = await _webViewController!.evaluateJavascript(source: 'window.getFabricData();');
+    if (fabricData != null) {
+      _channel!.sink.add(jsonEncode({
+        'type': 'canvas_update',
+        'payload': fabricData,
+      }));
     }
+  }
+
+  Future<void> _saveEvent() async {
+    if (_webViewController == null) return;
+    setState(() => _isSaving = true);
+
+    final fabricDataString = await _webViewController!.evaluateJavascript(source: 'window.getFabricData();');
+    final fabricData = jsonDecode(fabricDataString);
+
+    final apiService = Provider.of<AppState>(context, listen: false).apiService;
+
+    try {
+      final result = await apiService.saveEvent(
+        eventId: _eventId,
+        name: _eventNameController.text,
+        posterData: fabricData,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Event saved successfully!'), backgroundColor: Colors.green),
+        );
+        if (_eventId == null) {
+          setState(() {
+            _eventId = result['id'].toString();
+          });
+          // Re-connect websocket with the new event ID
+          _channel?.sink.close();
+          _connectWebSocket();
+        }
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error saving event: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isSaving = false);
+      }
+    }
+  }
+
+  Future<void> _downloadPdf() async {
+    if (_eventId == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please save the event before downloading.'), backgroundColor: Colors.orange),
+      );
+      return;
+    }
+    setState(() => _isDownloading = true);
+    final apiService = Provider.of<AppState>(context, listen: false).apiService;
+    try {
+      await apiService.downloadPdf(_eventId!);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('PDF download started! Check your downloads folder.'), backgroundColor: Colors.green),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Error downloading PDF: $e'), backgroundColor: Colors.red),
+        );
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isDownloading = false);
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _syncTimer?.cancel();
+    _channel?.sink.close();
+    _eventNameController.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: Text('Poster Editor'),
+        title: Text(_eventId == null ? 'Create Event' : 'Edit Event'),
         actions: [
-          IconButton(
-            icon: Icon(Icons.save_alt),
-            onPressed: () async {
-              final bytes = await _exportPng();
-              if (bytes != null) {
-                // In a real app: upload to backend or save to gallery/filesystem
-                showDialog(context: context, builder: (_) => AlertDialog(title: Text('Exported'), content: Text('PNG bytes length: ${bytes.length}')));
-              }
-            },
-          )
+          if (_isDownloading)
+            const Padding(
+              padding: EdgeInsets.only(right: 16.0),
+              child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))),
+            )
+          else
+            IconButton(
+              icon: const Icon(Icons.download),
+              onPressed: _downloadPdf,
+              tooltip: 'Download as PDF',
+            ),
+          if (_isSaving)
+            const Padding(
+              padding: EdgeInsets.only(right: 16.0),
+              child: Center(child: SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))),
+            )
+          else
+            IconButton(
+              icon: const Icon(Icons.save),
+              onPressed: _saveEvent,
+              tooltip: 'Save Event',
+            ),
         ],
       ),
-      body: Row(
+      body: Column(
         children: [
+          Padding(
+            padding: const EdgeInsets.all(8.0),
+            child: TextField(
+              controller: _eventNameController,
+              decoration: const InputDecoration(
+                labelText: 'Event Name',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (value) => _eventName = value,
+            ),
+          ),
           Expanded(
-            flex: 3,
-            child: Center(
-              child: RepaintBoundary(
-                key: _canvasKey,
-                child: Container(
-                  width: 600,
-                  height: 800,
-                  color: Colors.white,
-                  child: Stack(
-                    children: objects.map((o) => _buildObjectWidget(o)).toList(),
-                  ),
+            child: Stack(
+              children: [
+                InAppWebView(
+                  initialFile: 'assets/fabric_editor.html',
+                  onWebViewCreated: (controller) {
+                    _webViewController = controller;
+                  },
+                  onLoadStop: (controller, url) {
+                     setState(() {
+                      _isWebViewReady = true;
+                    });
+                    _webViewController?.evaluateJavascript(source: 'window.loadFabricDataFromEvent($_eventId);');
+                    _startAutoSync();
+                  },
+                  onConsoleMessage: (controller, consoleMessage) {
+                    print(consoleMessage);
+                  },
                 ),
-              ),
+                if (!_isWebViewReady)
+                  const Center(
+                    child: CircularProgressIndicator(),
+                  ),
+              ],
             ),
           ),
-          Expanded(
-            flex: 1,
-            child: Padding(
-              padding: const EdgeInsets.all(8.0),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  ElevatedButton(onPressed: _addText, child: Text('Add Text')),
-                  ElevatedButton(onPressed: _addLogo, child: Text('Add Logo')),
-                  ElevatedButton(onPressed: _saveTemplate, child: Text('Save Template')),
-                  SizedBox(height: 10),
-                  Text('Selected:'),
-                  if (selected != null)
-                    Expanded(child: _inspector(selected!))
-                  else
-                    Text('None')
-                ],
-              ),
-            ),
-          )
         ],
       ),
+      bottomNavigationBar: _buildToolbar(),
     );
   }
 
-  Widget _inspector(PosterObject o) {
-    return SingleChildScrollView(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (o.type == 'text') ...[
-            TextField(
-              controller: TextEditingController(text: o.text),
-              onChanged: (v) => setState(() => o.text = v),
-              decoration: InputDecoration(labelText: 'Text'),
+  Widget _buildToolbar() {
+    return BottomAppBar(
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: Row(
+          children: <Widget>[
+            _ToolbarButton(
+              icon: Icons.text_fields,
+              label: 'Text',
+              onPressed: () => _webViewController?.evaluateJavascript(source: "window.addText('New Text');"),
             ),
-            Row(children: [Text('Font size'), Expanded(child: Slider(value: o.fontSize, min: 8, max: 80, onChanged: (v) => setState(() => o.fontSize = v)))]),
-            Row(children: [Text('Color'), SizedBox(width: 8), GestureDetector(onTap: () {}, child: Container(width: 24, height: 24, color: o.color))])
+            _ToolbarButton(
+              icon: Icons.image,
+              label: 'Image',
+              onPressed: () async {
+                final apiService = Provider.of<AppState>(context, listen: false).apiService;
+                final imageUrl = await apiService.uploadImage();
+                if (imageUrl != null) {
+                  _webViewController?.evaluateJavascript(source: "window.addImage('$imageUrl');");
+                }
+              },
+            ),
+             _ToolbarButton(
+              icon: Icons.delete,
+              label: 'Delete',
+              onPressed: () => _webViewController?.evaluateJavascript(source: "window.deleteSelected();"),
+            ),
           ],
-          if (o.type == 'image') Text('Image: ${o.imageUrl}'),
-          SizedBox(height: 12),
-          Text('Transform'),
-          Row(children: [Text('Scale'), Expanded(child: Slider(value: o.scale, min: 0.2, max: 3.0, onChanged: (v) => setState(() => o.scale = v))) ]),
-          Row(children: [Text('Rotation'), Expanded(child: Slider(value: o.rotation, min: -3.14, max: 3.14, onChanged: (v) => setState(() => o.rotation = v))) ]),
-          SizedBox(height: 12),
-          ElevatedButton(onPressed: () => _delete(o), child: Text('Delete'))
-        ],
+        ),
       ),
     );
   }
+}
 
-  void _delete(PosterObject o) => setState(() => objects.removeWhere((x) => x.id == o.id));
+class _ToolbarButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback? onPressed;
 
-  Widget _buildObjectWidget(PosterObject o) {
-    final isSelected = o.id == selectedId || (selectedId == '' && objects.indexOf(o) == 0);
-    return Positioned(
-      left: o.position.dx,
-      top: o.position.dy,
-      child: GestureDetector(
-        onTap: () => setState(() => selectedId = o.id),
-        onPanUpdate: (details) => setState(() => o.position += details.delta),
-        onScaleUpdate: (details) {
-          // Combine scale and rotation
-          setState(() {
-            if (details.scale != 1.0) o.scale = (o.scale * details.scale).clamp(0.2, 5.0);
-            o.rotation += details.rotation;
-          });
-        },
-        child: Transform.rotate(
-          angle: o.rotation,
-          child: Transform.scale(
-            scale: o.scale,
-            child: Container(
-              decoration: isSelected ? BoxDecoration(border: Border.all(color: Colors.blueAccent)) : null,
-              padding: EdgeInsets.all(4),
-              child: o.type == 'text'
-                  ? Text(o.text, style: TextStyle(fontSize: o.fontSize, color: o.color))
-                  : Image.asset(o.imageUrl ?? '', width: 120, height: 120),
-            ),
-          ),
-        ),
+  const _ToolbarButton({required this.icon, required this.label, this.onPressed});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 8.0),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          IconButton(icon: Icon(icon), onPressed: onPressed, tooltip: label),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
       ),
     );
   }

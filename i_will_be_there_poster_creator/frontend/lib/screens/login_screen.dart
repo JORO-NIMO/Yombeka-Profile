@@ -1,49 +1,135 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../services/api_service.dart';
-import '../main.dart';
 
 class LoginScreen extends StatefulWidget {
+  const LoginScreen({Key? key}) : super(key: key);
+
   @override
   _LoginScreenState createState() => _LoginScreenState();
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final _email = TextEditingController();
-  final _password = TextEditingController();
-  bool loading = false;
+  final _emailController = TextEditingController();
+  final _passwordController = TextEditingController();
+  bool _isLogin = true;
+  bool _isLoading = false;
 
-  void _login() async {
-    setState(() => loading = true);
-    final api = ApiService();
-    final res = await api.login(_email.text.trim(), _password.text.trim());
-    setState(() => loading = false);
-    if (res != null && res['token'] != null) {
-      Provider.of<AppState>(context, listen: false).setToken(res['token']);
-      Navigator.pushReplacementNamed(context, '/dashboard');
-    } else {
-      showDialog(context: context, builder: (_) => AlertDialog(title: Text('Login failed'), content: Text(res?['message'] ?? 'Unknown')));
+  Future<void> _authenticate() async {
+    if (_emailController.text.isEmpty || _passwordController.text.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please fill all fields'), backgroundColor: Colors.red),
+      );
+      return;
     }
-  }
 
-  void _goRegister() {
-    Navigator.pushNamed(context, '/dashboard'); // For MVP: allow skipping
+    setState(() {
+      _isLoading = true;
+    });
+
+    final apiService = Provider.of<AppState>(context, listen: false).apiService;
+    final email = _emailController.text;
+    final password = _passwordController.text;
+
+    try {
+      String message;
+      if (_isLogin) {
+        await apiService.login(email, password);
+        message = 'Login successful';
+      } else {
+        await apiService.register(email, password);
+        message = 'Registration successful! Please log in.';
+      }
+
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: Colors.green),
+      );
+
+      if (_isLogin) {
+        Navigator.of(context).pushReplacementNamed('/dashboard');
+      } else {
+        // Switch to login view after successful registration
+        setState(() {
+          _isLogin = true;
+        });
+      }
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Error: ${e.toString()}'), backgroundColor: Colors.red),
+      );
+    } finally {
+      setState(() {
+        _isLoading = false;
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: Text('Login')),
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
-          children: [
-            TextField(controller: _email, decoration: InputDecoration(labelText: 'Email')),
-            TextField(controller: _password, decoration: InputDecoration(labelText: 'Password'), obscureText: true),
-            SizedBox(height: 20),
-            ElevatedButton(onPressed: loading ? null : _login, child: Text(loading ? 'Logging...' : 'Login')),
-            TextButton(onPressed: _goRegister, child: Text('Continue as demo (skip auth)'))
-          ],
+      body: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            child: Container(
+              constraints: const BoxConstraints(maxWidth: 400),
+              padding: const EdgeInsets.all(24.0),
+              child: Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: <Widget>[
+                  Text(
+                    _isLogin ? 'Welcome Back!' : 'Create Account',
+                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(fontWeight: FontWeight.bold),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    _isLogin ? 'Log in to continue' : 'Sign up to get started',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(color: Colors.grey[600]),
+                    textAlign: TextAlign.center,
+                  ),
+                  const SizedBox(height: 40),
+                  TextField(
+                    controller: _emailController,
+                    decoration: const InputDecoration(
+                      labelText: 'Email',
+                      prefixIcon: Icon(Icons.email_outlined),
+                    ),
+                    keyboardType: TextInputType.emailAddress,
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _passwordController,
+                    decoration: const InputDecoration(
+                      labelText: 'Password',
+                      prefixIcon: Icon(Icons.lock_outline),
+                    ),
+                    obscureText: true,
+                  ),
+                  const SizedBox(height: 24),
+                  _isLoading
+                      ? const Center(child: CircularProgressIndicator())
+                      : ElevatedButton(
+                          onPressed: _authenticate,
+                          child: Text(_isLogin ? 'Login' : 'Register'),
+                        ),
+                  const SizedBox(height: 16),
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _isLogin = !_isLogin;
+                      });
+                    },
+                    child: Text(
+                      _isLogin
+                          ? 'Don\'t have an account? Register'
+                          : 'Already have an account? Login',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );

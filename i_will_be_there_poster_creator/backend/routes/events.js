@@ -5,14 +5,26 @@ const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
+const { generatePdfFromPosterData } = require('../services/pdfGenerator');
+const cloudinary = require('cloudinary').v2;
+const { CloudinaryStorage } = require('multer-storage-cloudinary');
 
-const JWT_SECRET = process.env.JWT_SECRET || 'dev_secret_change_me';
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
-// Configure uploads (simple local storage)
-const uploadDir = path.join(__dirname, '..', 'uploads');
-if (!fs.existsSync(uploadDir)) fs.mkdirSync(uploadDir, { recursive: true });
-const storage = multer.diskStorage({ destination: uploadDir, filename: (req, file, cb) => cb(null, `${Date.now()}-${file.originalname}`) });
-const upload = multer({ storage });
+const storage = new CloudinaryStorage({
+  cloudinary: cloudinary,
+  params: {
+    folder: 'posters',
+    format: async (req, file) => 'png', // supports promises as well
+    public_id: (req, file) => `${Date.now()}-${file.originalname}`,
+  },
+});
+
+const upload = multer({ storage: storage });
 
 function authMiddleware(req, res, next) {
   const auth = req.headers['authorization'];
@@ -57,11 +69,36 @@ router.get('/:id', async (req, res) => {
   }
 });
 
-// POST /events/upload -> upload image/logo
+// POST /events/upload -> upload image/logo to Cloudinary
 router.post('/upload', upload.single('file'), (req, res) => {
   if (!req.file) return res.status(400).json({ message: 'No file uploaded' });
-  const url = `/uploads/${req.file.filename}`;
-  res.json({ url });
+  // The secure_url is the public URL of the uploaded image.
+  res.json({ url: req.file.path });
+});
+
+// GET /events/:id/download/pdf -> Download poster as PDF
+router.get('/:id/download/pdf', async (req, res) => {
+  const id = req.params.id;
+  try {
+    const result = await db.query('SELECT poster_data FROM events WHERE id = $1', [id]);
+    if (result.rowCount === 0) return res.status(404).json({ message: 'Not found' });
+
+    const posterData = result.rows[0].poster_data;
+    if (!posterData) return res.status(400).json({ message: 'No poster data available for this event.' });
+
+    const pdfBuffer = await generatePdfFromPosterData(posterData);
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Length': pdfBuffer.length,
+      'Content-Disposition': `attachment; filename="poster-${id}.pdf"`,
+    });
+    res.send(pdfBuffer);
+
+  } catch (err) {
+    console.error('PDF generation error', err);
+    res.status(500).json({ message: 'Failed to generate PDF.' });
+  }
 });
 
 module.exports = router;
